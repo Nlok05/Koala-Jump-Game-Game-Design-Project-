@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+ <meta charset="UTF-8" />
+ <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+ <title>Koala Jumper</title>
+ <style>
+   body{
+     margin:0;padding:0;display:flex;justify-content:center;align-items:center;
+     height:100vh;background:#1d2430;font-family:Arial,Helvetica,sans-serif;
+   }
+   canvas{border:2px solid #fff;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.45)}
+   canvas{ image-rendering: pixelated; }
+ </style>
+</head>
+<body>
+ <canvas id="gameCanvas"></canvas>
+
+ <script>
+   const canvas = document.getElementById('gameCanvas');
+   const ctx = canvas.getContext('2d');
+
+   // --- Compatibility helpers ---
+   // roundRect polyfill (for browsers that don't support ctx.roundRect)
+   if (!ctx.roundRect) {
+     ctx.roundRect = function (x, y, w, h, r) {
+       r = Math.min(r || 0, w / 2, h / 2);
+       this.beginPath();
+       this.moveTo(x + r, y);
+       this.lineTo(x + w - r, y);
+       this.quadraticCurveTo(x + w, y, x + w, y + r);
+       this.lineTo(x + w, y + h - r);
+       this.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+       this.lineTo(x + r, y + h);
+       this.quadraticCurveTo(x, y + h, x, y + h - r);
+       this.lineTo(x, y + r);
+       this.quadraticCurveTo(x, y, x + r, y);
+       this.closePath();
+       return this;
+     };
+   }
+
+   // --- Game Configuration ---
+   const GAME_WIDTH = 600;
+   const GAME_HEIGHT = 800;
+   canvas.width = GAME_WIDTH;
+   canvas.height = GAME_HEIGHT;
+
+   // ===== Speed tweak for Infinite mode only =====
+   const INFINITE_SPEED_MULT = 1.2; // <— bump this up/down to taste
+
+   // ----- Player tuning (slower & smoother baseline) -----
+   const PLAYER_WIDTH = 34;
+   const PLAYER_HEIGHT = 34;
+   const MOVE_SPEED_GROUND = 5.2;
+   const MOVE_SPEED_AIR   = 4.6;
+   const GRAVITY = 0.58;
+   const JUMP_VELOCITY = -15;
+   const MAX_FALL_SPEED = 18;
+
+   // Jump QoL
+   const COYOTE_TIME_MS  = 120;
+   const JUMP_BUFFER_MS  = 150;
+   const MAX_JUMPS = 2;
+   let lastOnGroundTime = -Infinity;
+   let lastJumpPressTime = -Infinity;
+
+   // Platforms/world
+   const PLATFORM_HEIGHT = 22;
+   const PLATFORM_BASE_WIDTH = 190;
+   const PLATFORM_SPACING_Y = 155;
+   const INITIAL_PLATFORMS = 10;
+   const MOVING_PLATFORM_SPEED = 0.6;
+
+   // Hazards
+   const SPIKE_SIZE = 15;
+   const CAR_WIDTH = 50;
+   const CAR_HEIGHT = 25;
+   const CAR_SPEED = 1.0;
+
+   // Bottom spike strip (fixed-size teeth)
+   const SPIKE_GRACE_MS = 4000; // full grace after start & infinite-mode revive
+   const TRI_HEIGHT = 26;
+   const TRI_WIDTH  = 24;
+
+   // Spike pacing
+   const SPIKE_RISE_BASE = 0.06; // Infinite mode steady pace
+   const SPIKE_RISE_MAX  = 0.28; // Finish mode late ramp
+   const SPIKE_RISE_EASE_START = 0.65;
+   let spikeRiseOffset = 0;
+
+   // Power-ups
+   const POWERUP_SIZE = 20;
+   const INVINCIBILITY_DURATION = 10000; // 10s
+   const FLOAT_DURATION = 10000; // 10s
+   const FLOAT_ASCENT = -2.0;
+   const HEART_CHANCE = 0.03;
+   const INVINC_CHANCE = 0.04;
+   const FLOAT_CHANCE  = 0.06;
+
+   // Revive safety
+   const REVIVE_INVINCIBLE_MS = 1500; // brief protection after revive
+   const REVIVE_SAFETY_GAP = 90;
+
+   // Finish Mode banner distance (longer)
+   const FINISH_DISTANCE = 4000;
+
+   // ====== Game States ======
+   // 'menu' | 'countdown' | 'playing' | 'reviveCountdown' | 'gameOver' | 'win'
+   let gameState = 'menu';
+   let mode = null; // 'finish' | 'infinite'
+
+   // Countdown
+   let countdownStart = 0;
+
+   // Game state vars
+   let player, platforms, hazards, powerups, finishLine;
+   let keys = { right:false, left:false };
+   let score = 0;
+   let bestScore = Number(localStorage.getItem('kangaroo_best') || 0);
+   let hearts = 0;
+   let cameraY = 0;
+   let gameStartTime = 0; // used for spike grace timing
+
+   // --- Audio (lazy init: avoids autoplay errors) ---
+   let audioCtx = null;
+   function ensureAudio(){
+     try{
+       if(!audioCtx){
+         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+       }
+       if(audioCtx && audioCtx.state === 'suspended'){
+         audioCtx.resume();
+       }
+     }catch(e){
+       audioCtx = null; // audio not available; game still works
+     }
+   }
+
+   function playSound(type){
+     if(!audioCtx) return;
+     const osc = audioCtx.createOscillator();
+     const gain = audioCtx.createGain();
+     osc.connect(gain); gain.connect(audioCtx.destination);
+
+     if(type==='jump'){
+       osc.type='sine'; osc.frequency.setValueAtTime(500, audioCtx.currentTime);
+       gain.gain.setValueAtTime(0.09, audioCtx.currentTime);
+       gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime+0.22);
+     }else if(type==='hit'){
+       osc.type='square'; osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+       gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+       gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime+0.35);
+     }else if(type==='heart'){
+       osc.type='triangle'; osc.frequency.setValueAtTime(660, audioCtx.currentTime);
+       gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+       gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime+0.25);
+     }else if(type==='win'){
+       osc.type='triangle'; osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+       gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
+       gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime+0.5);
+     }else if(type==='tick'){
+       osc.type='sine'; osc.frequency.setValueAtTime(700, audioCtx.currentTime);
+       gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+       gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime+0.15);
+     }
+     osc.start(); osc.stop(audioCtx.currentTime+0.45);
+   }
+
+   // Helpers
+   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+   function smoothstep(t){ return t*t*(3 - 2*t); }
+   function progressToFinish(){
+     if(mode!=='finish') return clamp(score / FINISH_DISTANCE, 0, 0.999);
+     return clamp(score / FINISH_DISTANCE, 0, 1);
+   }
+
+   // Spike speed logic
+   function currentSpikeRiseRate(){
+     if (mode === 'infinite') return SPIKE_RISE_BASE; // steady in infinite
+     const p = progressToFinish(); // ramp in finish
+     if (p <= SPIKE_RISE_EASE_START) return SPIKE_RISE_BASE;
+     const t = clamp((p - SPIKE_RISE_EASE_START) / (1 - SPIKE_RISE_EASE_START), 0, 1);
+     const eased = smoothstep(t);
+     return SPIKE_RISE_BASE + (SPIKE_RISE_MAX - SPIKE_RISE_BASE) * eased;
+   }
+   function spikePeakY(){
+     const rectTop = GAME_HEIGHT - spikeRiseOffset;
+     return rectTop - TRI_HEIGHT;
+   }
+
+   // ===== Finish Line =====
+   class FinishLine {
+     constructor(y){
+       this.y = y;
+       this.bannerH = 16;
+       this.marginX = 60;
+       this.poleW = 10;
+       this.poleH = 60;
+       this.checkSize = 12;
+     }
+     get rect(){
+       const x = this.marginX;
+       const w = GAME_WIDTH - this.marginX*2;
+       const y = this.y;
+       const h = this.bannerH;
+       return {x, y, w, h};
+     }
+     draw(){
+       const r = this.rect;
+       const screenY = r.y - cameraY;
+       ctx.fillStyle = '#444';
+       ctx.fillRect(this.marginX - this.poleW, screenY - this.poleH, this.poleW, this.poleH*2);
+       ctx.fillRect(GAME_WIDTH - this.marginX, screenY - this.poleH, this.poleW, this.poleH*2);
+
+       ctx.fillStyle = '#fff';
+       ctx.fillRect(r.x, screenY, r.w, r.h);
+
+       ctx.fillStyle = '#000';
+       for (let y = 0; y < r.h; y += this.checkSize){
+         for (let x = 0; x < r.w; x += this.checkSize){
+           const col = Math.floor(x/this.checkSize);
+           const row = Math.floor(y/this.checkSize);
+           if ((col + row) % 2 === 0){
+             ctx.fillRect(r.x + x, screenY + y, this.checkSize, this.checkSize);
+           }
+         }
+       }
+
+       ctx.fillStyle = 'yellow';
+       ctx.font = '20px Arial';
+       ctx.textAlign = 'center';
+       ctx.fillText('🏁 Finish', r.x + r.w/2, screenY - 10);
+     }
+     collidesWith(px, py, pw, ph){
+       const r = this.rect;
+       return (px < r.x + r.w && px + pw > r.x && py < r.y + r.h && py + ph > r.y);
+     }
+   }
+
+   // ===== Player (KOALA) =====
+   class Player{
+     constructor(){
+       this.width = PLAYER_WIDTH;
+       this.height = PLAYER_HEIGHT;
+       this.x = GAME_WIDTH/2 - this.width/2;
+       this.y = GAME_HEIGHT - 50 - this.height;
+       this.vx = 0; this.vy = 0;
+       this.isGrounded = false;
+       this.isInvincible = false;
+       this.isFloating = false;
+       this.invincibilityTimer = 0;
+       this.floatTimer = 0;
+       this.jumpsRemaining = MAX_JUMPS;
+     }
+
+     // Small rounded badge helper
+     badge(text, offX, offY, fill='rgba(0,0,0,0.65)'){
+       ctx.save();
+       ctx.translate(offX, offY);
+       ctx.font = '12px Arial';
+       const padX = 6, padY = 3;
+       const w = ctx.measureText(text).width + padX*2;
+       const h = 16;
+       const r = 8;
+       ctx.fillStyle = fill;
+       ctx.beginPath();
+       ctx.moveTo(-w/2 + r, -h/2);
+       ctx.lineTo(w/2 - r, -h/2);
+       ctx.quadraticCurveTo(w/2, -h/2, w/2, -h/2 + r);
+       ctx.lineTo(w/2, h/2 - r);
+       ctx.quadraticCurveTo(w/2, h/2, w/2 - r, h/2);
+       ctx.lineTo(-w/2 + r, h/2);
+       ctx.quadraticCurveTo(-w/2, h/2, -w/2, h/2 - r);
+       ctx.lineTo(-w/2, -h/2 + r);
+       ctx.quadraticCurveTo(-w/2, -h/2, -w/2 + r, -h/2);
+       ctx.closePath();
+       ctx.fill();
+       ctx.fillStyle = '#fff';
+       ctx.textAlign='center';
+       ctx.textBaseline='middle';
+       ctx.fillText(text, 0, 0);
+       ctx.restore();
+     }
+
+     drawKoala(x,y){
+       ctx.save();
+       ctx.translate(x + this.width/2, y + this.height/2 - cameraY);
+
+       const fur = this.isInvincible ? 'rgb(255,200,0)' : '#9aa0a6';
+       const innerEar = this.isInvincible ? 'rgba(255,230,120,0.9)' : '#f0b6c1';
+       const darkFur = this.isInvincible ? 'rgb(235,190,0)' : '#7f858a';
+
+       // EARS
+       ctx.fillStyle = fur;
+       ctx.beginPath(); ctx.arc(-10, -14, 9, 0, Math.PI*2); ctx.fill();
+       ctx.beginPath(); ctx.arc( 14, -14, 9, 0, Math.PI*2); ctx.fill();
+       ctx.fillStyle = innerEar;
+       ctx.beginPath(); ctx.arc(-10, -14, 5, 0, Math.PI*2); ctx.fill();
+       ctx.beginPath(); ctx.arc( 14, -14, 5, 0, Math.PI*2); ctx.fill();
+
+       // HEAD
+       ctx.fillStyle = fur;
+       ctx.beginPath(); ctx.arc(2, -6, 10, 0, Math.PI*2); ctx.fill();
+
+       // NOSE
+       ctx.fillStyle = '#2b2b2b';
+       ctx.beginPath(); ctx.ellipse(2, -4, 3.5, 5, 0, 0, Math.PI*2); ctx.fill();
+
+       // EYES
+       ctx.fillStyle = '#111';
+       ctx.beginPath(); ctx.arc(-2, -8, 1.5, 0, Math.PI*2); ctx.fill();
+       ctx.beginPath(); ctx.arc( 6, -8, 1.5, 0, Math.PI*2); ctx.fill();
+
+       // BODY
+       ctx.fillStyle = fur;
+       ctx.beginPath(); ctx.ellipse(0, 8, 12, 14, 0, 0, Math.PI*2); ctx.fill();
+
+       // BELLY
+       ctx.fillStyle = '#d6d9dd';
+       ctx.beginPath(); ctx.ellipse(0, 10, 7.5, 9, 0, 0, Math.PI*2); ctx.fill();
+
+       // ARMS/LEGS
+       ctx.fillStyle = darkFur;
+       ctx.fillRect(-9, 6, 4, 6);
+       ctx.fillRect( 6, 6, 4, 6);
+       ctx.fillRect(-6, 16, 6, 6);
+       ctx.fillRect( 2, 16, 6, 6);
+
+       // Auras
+       if(this.isInvincible){
+         ctx.strokeStyle = 'rgba(255,220,80,0.95)';
+         ctx.lineWidth = 3;
+         ctx.beginPath(); ctx.arc(0,0,24,0,Math.PI*2); ctx.stroke();
+       }
+       if(this.isFloating){
+         ctx.strokeStyle = 'rgba(137,207,240,0.9)';
+         ctx.lineWidth = 3;
+         ctx.beginPath(); ctx.arc(0,0,22,0,Math.PI*2); ctx.stroke();
+       }
+
+       // Timers (separate badges)
+       const showInv = this.isInvincible && this.invincibilityTimer > 0;
+       const showFlo = this.isFloating && this.floatTimer > 0;
+
+       if (showInv && showFlo){
+         const secsI = Math.max(0, Math.ceil(this.invincibilityTimer/100)/10);
+         const secsF = Math.max(0, Math.ceil(this.floatTimer/100)/10);
+         this.badge(`🛡 ${secsI}s`, -22, -34, 'rgba(60,50,10,0.7)');
+         this.badge(`🫧 ${secsF}s`,  22, -34, 'rgba(20,40,60,0.7)');
+       } else if (showInv){
+         const secsI = Math.max(0, Math.ceil(this.invincibilityTimer/100)/10);
+         this.badge(`🛡 ${secsI}s`, 0, -34, 'rgba(60,50,10,0.7)');
+       } else if (showFlo){
+         const secsF = Math.max(0, Math.ceil(this.floatTimer/100)/10);
+         this.badge(`🫧 ${secsF}s`, 0, -34, 'rgba(20,40,60,0.7)');
+       }
+
+       ctx.restore();
+     }
+
+     draw(){ this.drawKoala(this.x, this.y); }
+
+     jumpNow(){
+       this.vy = JUMP_VELOCITY;
+       this.isGrounded = false;
+       this.jumpsRemaining = Math.max(0, this.jumpsRemaining - 1);
+       lastJumpPressTime = -Infinity;
+       playSound('jump');
+     }
+     tryConsumeJump(){
+       const now = performance.now();
+       const canCoyote = (now - lastOnGroundTime) <= COYOTE_TIME_MS;
+       const jumpBuffered = (now - lastJumpPressTime) <= JUMP_BUFFER_MS;
+       if (jumpBuffered && (this.isGrounded || canCoyote || this.jumpsRemaining > 0)){
+         this.jumpNow();
+       }
+     }
+     update(){
+       if(this.isInvincible){
+         this.invincibilityTimer -= 1000/60;
+         if(this.invincibilityTimer <= 0) this.isInvincible = false;
+       }
+       if(this.isFloating){
+         this.floatTimer -= 1000/60;
+         this.vy = FLOAT_ASCENT;
+         if(this.floatTimer <= 0){ this.isFloating=false; this.vy=1; }
+       }else{
+         this.vy += GRAVITY;
+         if(this.vy > MAX_FALL_SPEED) this.vy = MAX_FALL_SPEED;
+       }
+
+       // ===== Faster horizontal movement in Infinite mode =====
+       const baseSpeed = this.isGrounded ? MOVE_SPEED_GROUND : MOVE_SPEED_AIR;
+       const mult = (mode === 'infinite') ? INFINITE_SPEED_MULT : 1;
+       const speed = baseSpeed * mult;
+
+       this.vx = 0;
+       if(keys.left)  this.vx -= speed;
+       if(keys.right) this.vx += speed;
+
+       this.x += this.vx;
+       this.y += this.vy;
+
+       if(this.x < 0) this.x = 0;
+       if(this.x + this.width > GAME_WIDTH) this.x = GAME_WIDTH - this.width;
+
+       // Spike collision (after grace)
+       const elapsed = performance.now() - gameStartTime;
+       if (elapsed >= SPIKE_GRACE_MS) {
+         if (!this.isInvincible && (this.y - cameraY + this.height > spikePeakY())) {
+           playSound('hit');
+           gameState = 'gameOver';
+         }
+       }
+     }
+     jumpRequest(){ lastJumpPressTime = performance.now(); }
+     activateInvincibility(){ this.isInvincible = true; this.invincibilityTimer = INVINCIBILITY_DURATION; }
+     activateFloat(){ this.isFloating = true; this.floatTimer = FLOAT_DURATION; }
+   }
+
+   class Platform{
+     constructor(y, type='normal', width=PLATFORM_BASE_WIDTH){
+       this.width = width; this.height = PLATFORM_HEIGHT;
+       this.x = Math.random() * (GAME_WIDTH - this.width);
+       this.y = y; this.type = type;
+       this.hasSpikes = Math.random() < 0.18;
+       this.hasCar = !this.hasSpikes && this.type!=='split' && Math.random() < 0.12;
+       this.direction = 1;
+     }
+     draw(){
+       ctx.save();
+       ctx.beginPath();
+       ctx.roundRect(this.x, this.y - cameraY, this.width, this.height, 4);
+       ctx.fillStyle = (this.type==='split') ? '#8B4513' : '#2E8B57';
+       ctx.fill();
+       ctx.restore();
+       if(this.type==='split'){
+         ctx.fillStyle = '#87CEEB';
+         ctx.fillRect(this.x + this.width/2 - 6, this.y - cameraY, 12, this.height);
+       }
+     }
+     update(){
+       if(this.type==='moving'){
+         this.x += this.direction * MOVING_PLATFORM_SPEED;
+         if(this.x <= 0 || this.x + this.width >= GAME_WIDTH) this.direction *= -1;
+       }
+     }
+   }
+
+   class Hazard{
+     constructor(platform, type){
+       this.type = type; this.platform = platform;
+       if(type==='spike'){
+         this.x = platform.x + Math.random() * (platform.width - SPIKE_SIZE);
+         this.y = platform.y - SPIKE_SIZE;
+       }else{
+         this.x = platform.x; this.y = platform.y - CAR_HEIGHT;
+         this.width = CAR_WIDTH; this.height = CAR_HEIGHT; this.direction = 1;
+       }
+     }
+     draw(){
+       if(this.type==='spike'){
+         ctx.fillStyle = 'red';
+         ctx.beginPath();
+         ctx.moveTo(this.x, this.y - cameraY);
+         ctx.lineTo(this.x + SPIKE_SIZE/2, this.y + SPIKE_SIZE - cameraY);
+         ctx.lineTo(this.x - SPIKE_SIZE/2, this.y + SPIKE_SIZE - cameraY);
+         ctx.closePath(); ctx.fill();
+       }else{
+         ctx.fillStyle = '#D2B48C'; ctx.fillRect(this.x, this.y - cameraY, this.width, this.height);
+         ctx.fillStyle = '#A0522D'; ctx.fillRect(this.x, this.y + this.height*0.6 - cameraY, this.width, this.height*0.4);
+       }
+     }
+     update(){
+       if(this.type==='car'){
+         this.x += this.direction * CAR_SPEED;
+         if(this.x <= this.platform.x || this.x + this.width >= this.platform.x + this.platform.width) this.direction *= -1;
+       }
+     }
+   }
+
+   class PowerUp{
+     constructor(platform, type){
+       this.type = type; this.platform = platform;
+       this.x = platform.x + platform.width/2 - POWERUP_SIZE/2;
+       this.y = platform.y - POWERUP_SIZE - 20;
+       this.size = POWERUP_SIZE; this.active = true;
+     }
+     draw(){
+       if(!this.active) return;
+       if(this.type==='invincibility'){
+         ctx.fillStyle='gold';
+         ctx.beginPath();
+         ctx.arc(this.x + this.size/2, this.y - cameraY + this.size/2, this.size/2, 0, Math.PI*2);
+         ctx.fill();
+       }else if(this.type==='float'){
+         ctx.fillStyle='rgba(173,216,230,0.7)'; ctx.strokeStyle='white'; ctx.lineWidth=2;
+         ctx.beginPath();
+         ctx.arc(this.x + this.size/2, this.y - cameraY + this.size/2, this.size/2, 0, Math.PI*2);
+         ctx.fill(); ctx.stroke();
+       }else if(this.type==='heart'){
+         ctx.save();
+         ctx.translate(this.x + this.size/2, this.y - cameraY + this.size/2);
+         ctx.fillStyle = '#ff4d6d';
+         ctx.beginPath();
+         const r = this.size/4;
+         ctx.moveTo(0, r);
+         ctx.bezierCurveTo(r*2, -r,  r, -r*2, 0, -r/4);
+         ctx.bezierCurveTo(-r, -r*2, -r*2, -r, 0, r);
+         ctx.fill();
+         ctx.restore();
+       }
+     }
+   }
+
+   // ====== Decorated Background ======
+   const decor = { clouds: [], t0: performance.now() };
+   function initDecor(){
+     decor.clouds = [];
+     for (let i=0;i<12;i++){
+       decor.clouds.push({
+         x: Math.random()*GAME_WIDTH,
+         y: Math.random()*300 + 40,
+         w: 60 + Math.random()*90,
+         h: 24 + Math.random()*16,
+         speed: 0.15 + Math.random()*0.2
+       });
+     }
+   }
+   function drawSun(){
+     const cx = 90, cy = 90;
+     const grad = ctx.createRadialGradient(cx,cy,10, cx,cy,80);
+     grad.addColorStop(0,'#fff9c4');
+     grad.addColorStop(1,'rgba(255,223,70,0)');
+     ctx.fillStyle = grad;
+     ctx.beginPath(); ctx.arc(cx,cy,80,0,Math.PI*2); ctx.fill();
+
+     ctx.fillStyle = '#ffd54f';
+     ctx.beginPath(); ctx.arc(cx,cy,28,0,Math.PI*2); ctx.fill();
+   }
+   function drawCloud(c){
+     const puff = (x,y,r)=>{ ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); };
+     ctx.fillStyle = 'rgba(255,255,255,0.9)';
+     const x = c.x, y = c.y;
+     puff(x,y,c.h); puff(x+c.w*0.15,y-10,c.h*0.9); puff(x+c.w*0.35,y,c.h*1.05);
+     puff(x+c.w*0.6,y-8,c.h*0.85); puff(x+c.w*0.8,y,c.h*0.9);
+   }
+   function updateClouds(){
+     for (const c of decor.clouds){
+       c.x += c.speed;
+       if (c.x - c.w > GAME_WIDTH) {
+         c.x = -c.w;
+         c.y = Math.random()*300 + 40;
+       }
+     }
+   }
+   function drawParallaxLayer(color, baseH, amplitude, speedFactor){
+     const y = GAME_HEIGHT - baseH + (cameraY * speedFactor % (amplitude*2));
+     ctx.fillStyle = color;
+     ctx.beginPath();
+     ctx.moveTo(0, y);
+     const waveW = 120;
+     for(let x=0;x<=GAME_WIDTH;x+=waveW){
+       const dy = Math.sin((x + performance.now()*0.0005) * 0.02) * amplitude;
+       ctx.lineTo(x, y + dy);
+     }
+     ctx.lineTo(GAME_WIDTH, GAME_HEIGHT);
+     ctx.lineTo(0, GAME_HEIGHT);
+     ctx.closePath();
+     ctx.fill();
+   }
+   function drawTreesRow(offset, scale, alpha){
+     const baseY = GAME_HEIGHT - offset + (cameraY * 0.35 % 200);
+     ctx.save();
+     ctx.globalAlpha = alpha;
+     ctx.fillStyle = '#2b5d34';
+     for(let x=-50; x<GAME_WIDTH+50; x+=70){
+       const h = 60*scale + (Math.sin((x+performance.now()*0.001)*0.01)*10);
+       ctx.fillStyle = '#5c3d2e';
+       ctx.fillRect(x+28, baseY - h + 20, 8, h-20);
+       ctx.fillStyle = '#2b5d34';
+       ctx.beginPath();
+       ctx.moveTo(x+32, baseY - h - 10);
+       ctx.lineTo(x+10, baseY - 10);
+       ctx.lineTo(x+54, baseY - 10);
+       ctx.closePath();
+       ctx.fill();
+       ctx.beginPath();
+       ctx.moveTo(x+32, baseY - h);
+       ctx.lineTo(x, baseY);
+       ctx.lineTo(x+64, baseY);
+       ctx.closePath();
+       ctx.fill();
+     }
+     ctx.restore();
+   }
+   function drawBackground(){
+     const g = ctx.createLinearGradient(0,0,0,GAME_HEIGHT);
+     g.addColorStop(0, '#7ecbff');
+     g.addColorStop(0.6, '#b6e1ff');
+     g.addColorStop(1, '#ffe1f0');
+     ctx.fillStyle = g;
+     ctx.fillRect(0,0,GAME_WIDTH,GAME_HEIGHT);
+
+     drawSun();
+     updateClouds();
+     decor.clouds.forEach(drawCloud);
+
+     drawParallaxLayer('#3b4a6b', 420, 18, 0.10);
+     drawParallaxLayer('#4a6b5c', 300, 22, 0.18);
+     drawParallaxLayer('#2f6f3f', 200, 26, 0.28);
+
+     drawTreesRow(120, 1.0, 0.35);
+     drawTreesRow(70,  0.8, 0.45);
+   }
+
+   // ====== Menus & Overlays ======
+   const btns = {
+     finish: {x: GAME_WIDTH/2 - 150, y: GAME_HEIGHT/2 - 10,  w: 300, h: 60, label:'Finish Mode (1)'},
+     infinite:{x: GAME_WIDTH/2 - 150, y: GAME_HEIGHT/2 + 70, w: 300, h: 60, label:'Infinite Mode (2)'}
+   };
+   const mouse = {x:0,y:0};
+   function drawButton(b){
+     const hover = mouse.x >= b.x && mouse.x <= b.x+b.w && mouse.y >= b.y && mouse.y <= b.y+b.h;
+     ctx.fillStyle = hover ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.35)';
+     ctx.fillRect(b.x, b.y, b.w, b.h);
+     ctx.strokeStyle = 'white'; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.w, b.h);
+     ctx.fillStyle='white'; ctx.font='24px Arial'; ctx.textAlign='center';
+     ctx.fillText(b.label, b.x + b.w/2, b.y + b.h/2 + 8);
+   }
+   function drawMenu(){
+     drawBackground();
+     ctx.fillStyle='rgba(0,0,0,0.35)';
+     ctx.fillRect(GAME_WIDTH/2-230, 120, 460, 90);
+     ctx.strokeStyle='rgba(255,255,255,0.6)';
+     ctx.strokeRect(GAME_WIDTH/2-230, 120, 460, 90);
+
+     ctx.fillStyle='white';
+     ctx.textAlign='center';
+     ctx.font='56px Arial';
+     ctx.fillText('Koala Jumper', GAME_WIDTH/2, 185);
+
+     ctx.font='22px Arial';
+     ctx.fillText('Choose a mode:', GAME_WIDTH/2, 255);
+
+     drawButton(btns.finish);
+     drawButton(btns.infinite);
+
+     ctx.font='18px Arial';
+     ctx.fillText('Controls: ← → move • Space jump (double) • H revive • M menu', GAME_WIDTH/2, GAME_HEIGHT - 40);
+   }
+
+   function drawBottomSpikes(){
+     const elapsed = performance.now() - gameStartTime;
+     if(elapsed < SPIKE_GRACE_MS) return;
+     const rectTop = GAME_HEIGHT - spikeRiseOffset;
+     const peakY = rectTop - TRI_HEIGHT;
+     ctx.fillStyle = '#4b2525';
+     ctx.fillRect(0, rectTop, GAME_WIDTH, GAME_HEIGHT - rectTop);
+     ctx.fillStyle = '#c0392b';
+     for(let x=0; x<GAME_WIDTH + TRI_WIDTH; x += TRI_WIDTH){
+       ctx.beginPath();
+       ctx.moveTo(x, rectTop);
+       ctx.lineTo(x + TRI_WIDTH/2, peakY);
+       ctx.lineTo(x + TRI_WIDTH, rectTop);
+       ctx.closePath();
+       ctx.fill();
+     }
+   }
+
+   function drawHUD(){
+     if (gameState==='menu') return;
+     ctx.fillStyle = 'rgba(0,0,0,0.35)';
+     ctx.fillRect(0, 0, GAME_WIDTH, 48);
+
+     ctx.textAlign='left';
+     ctx.fillStyle='white';
+     ctx.font='22px Arial';
+     ctx.fillText('🏆 Score: ' + score, 12, 30);
+
+     ctx.textAlign='center';
+     // Timers in HUD
+     let statusParts = [`❤️ Hearts: ${hearts}`];
+     if (player?.isInvincible){
+       const secsI = Math.max(0, Math.ceil(player.invincibilityTimer/100)/10);
+       statusParts.push(`🛡 ${secsI}s`);
+     }
+     if (player?.isFloating){
+       const secsF = Math.max(0, Math.ceil(player.floatTimer/100)/10);
+       statusParts.push(`🫧 ${secsF}s`);
+     }
+     ctx.fillText(statusParts.join('   '), GAME_WIDTH/2, 30);
+
+     ctx.textAlign='right';
+     ctx.fillText('⭐ Best: ' + bestScore, GAME_WIDTH - 12, 30);
+
+     if (mode==='finish' && finishLine){
+       ctx.textAlign='center';
+       ctx.font='14px Arial';
+       ctx.fillText(`Finish ~${FINISH_DISTANCE}`, GAME_WIDTH/2, 46);
+     }
+   }
+
+   function drawGameOver(){
+     ctx.fillStyle='rgba(0,0,0,0.6)';
+     ctx.fillRect(0,0,GAME_WIDTH,GAME_HEIGHT);
+     ctx.fillStyle='white';
+     ctx.textAlign='center';
+     ctx.font='60px Arial';
+     ctx.fillText('You Died!', GAME_WIDTH/2, GAME_HEIGHT/2 - 90);
+
+     ctx.font='26px Arial';
+     ctx.fillText(`Final: ${score}   •   Best: ${bestScore}`, GAME_WIDTH/2, GAME_HEIGHT/2 - 40);
+
+     ctx.font='24px Arial';
+     if (hearts > 0){
+       if (mode === 'infinite') {
+         ctx.fillText(`Press H to use a ❤️ and CONTINUE here (spikes reset)`, GAME_WIDTH/2, GAME_HEIGHT/2 + 10);
+       } else {
+         ctx.fillText(`Press H to use a ❤️ (revive)`, GAME_WIDTH/2, GAME_HEIGHT/2 + 10);
+       }
+       ctx.fillText('or press SPACE to restart • M for Menu', GAME_WIDTH/2, GAME_HEIGHT/2 + 40);
+     }else{
+       ctx.fillText('Press SPACE to Restart • M for Menu', GAME_WIDTH/2, GAME_HEIGHT/2 + 10);
+     }
+   }
+
+   function drawWin(){
+     ctx.fillStyle='rgba(0,0,0,0.6)';
+     ctx.fillRect(0,0,GAME_WIDTH,GAME_HEIGHT);
+     ctx.fillStyle='white'; ctx.textAlign='center';
+     ctx.font='60px Arial'; ctx.fillText('You Win! 🎉', GAME_WIDTH/2, GAME_HEIGHT/2 - 70);
+     ctx.font='26px Arial'; ctx.fillText(`Final: ${score}   •   Best: ${bestScore}`, GAME_WIDTH/2, GAME_HEIGHT/2 - 20);
+     ctx.font='24px Arial'; ctx.fillText('Press SPACE to Play Again • M for Menu', GAME_WIDTH/2, GAME_HEIGHT/2 + 30);
+   }
+
+   function drawCountdownOverlay(text){
+     ctx.fillStyle='rgba(0,0,0,0.45)';
+     ctx.fillRect(0,0,GAME_WIDTH,GAME_HEIGHT);
+     ctx.fillStyle='white';
+     ctx.textAlign='center';
+     ctx.font='96px Arial';
+     ctx.fillText(text, GAME_WIDTH/2, GAME_HEIGHT/2 + 20);
+   }
+
+   // ====== Init & Generation ======
+   function initRun(){
+     player = new Player();
+     platforms=[]; hazards=[]; powerups=[];
+     score=0; cameraY=0; spikeRiseOffset = 0; // spikes start at bottom
+     hearts = 0;
+     lastOnGroundTime = -Infinity;
+     lastJumpPressTime = -Infinity;
+
+     // ground
+     platforms.push(new Platform(GAME_HEIGHT - 50, 'normal', GAME_WIDTH));
+     for(let i=1;i<INITIAL_PLATFORMS;i++){
+       generatePlatform(GAME_HEIGHT - 50 - i * PLATFORM_SPACING_Y);
+     }
+
+     // finish line only for Finish mode
+     if (mode === 'finish'){
+       const finishYWorld = (GAME_HEIGHT - 50) - FINISH_DISTANCE;
+       finishLine = new FinishLine(finishYWorld);
+     } else {
+       finishLine = null;
+     }
+   }
+
+   function generatePlatform(y){
+     let type='normal';
+     const r = Math.random();
+     if(r < 0.1) type='split';
+     else if(r < 0.3) type='moving';
+     const p = new Platform(y, type);
+     platforms.push(p);
+
+     if(p.hasSpikes) hazards.push(new Hazard(p,'spike'));
+     if(p.hasCar) hazards.push(new Hazard(p,'car'));
+
+     const roll = Math.random();
+     if(roll < INVINC_CHANCE) powerups.push(new PowerUp(p,'invincibility'));
+     else if(roll < INVINC_CHANCE + FLOAT_CHANCE) powerups.push(new PowerUp(p,'float'));
+     else if(roll < INVINC_CHANCE + FLOAT_CHANCE + HEART_CHANCE) powerups.push(new PowerUp(p,'heart'));
+   }
+
+   // ====== Collisions ======
+   function checkCollisions(){
+     // platforms
+     let groundedNow = false;
+     platforms.forEach(platform=>{
+       if( player.vy > 0 &&
+           player.x < platform.x + platform.width &&
+           player.x + player.width > platform.x &&
+           player.y + player.height > platform.y &&
+           player.y + player.height < platform.y + platform.height){
+
+         if(platform.type==='split'){
+           const gapStart = platform.x + platform.width/2 - 6;
+           const gapEnd = gapStart + 12;
+           if(player.x + player.width > gapStart && player.x < gapEnd) return;
+         }
+         groundedNow = true;
+         player.vy = 0;
+         player.y = platform.y - player.height;
+       }
+     });
+
+     if (groundedNow){
+       if(!player.isGrounded) lastOnGroundTime = performance.now();
+       player.isGrounded = true;
+       player.jumpsRemaining = MAX_JUMPS;
+     }else{
+       player.isGrounded = false;
+     }
+
+     // hazards
+     hazards.forEach(h=>{
+       if(player.isInvincible) return;
+       let hit=false;
+       if(h.type==='spike'){
+         if (player.x < h.x + SPIKE_SIZE/2 &&
+             player.x + player.width > h.x - SPIKE_SIZE/2 &&
+             player.y < h.y + SPIKE_SIZE &&
+             player.y + player.height > h.y){ hit=true; }
+       }else{
+         if (player.x < h.x + h.width &&
+             player.x + player.width > h.x &&
+             player.y < h.y + h.height &&
+             player.y + player.height > h.y){ hit=true; }
+       }
+       if(hit){ gameState='gameOver'; playSound('hit'); }
+     });
+
+     // powerups
+     powerups.forEach(pu=>{
+       if(!pu.active) return;
+       if( player.x < pu.x + pu.size &&
+           player.x + player.width > pu.x &&
+           player.y < pu.y + pu.size &&
+           player.y + player.height > pu.y){
+
+         pu.active = false;
+         if(pu.type==='invincibility') player.activateInvincibility();
+         if(pu.type==='float')        player.activateFloat();
+         if(pu.type==='heart'){ hearts += 1; playSound('heart'); }
+       }
+     });
+
+     // finish
+     if (mode==='finish' && finishLine && finishLine.collidesWith(player.x, player.y, player.width, player.height)){
+       if (gameState === 'playing'){
+         gameState = 'win';
+         playSound('win');
+       }
+     }
+   }
+
+   // ====== Update / Draw ======
+   function update(){
+     if(gameState==='menu' || gameState==='win' || gameState==='gameOver') return;
+     if (gameState==='countdown' || gameState==='reviveCountdown') return;
+
+     // spikes rise after grace
+     const elapsed = performance.now() - gameStartTime;
+     if (elapsed >= SPIKE_GRACE_MS){
+       spikeRiseOffset += currentSpikeRiseRate();
+       spikeRiseOffset = Math.min(spikeRiseOffset, GAME_HEIGHT + 5000);
+     }
+
+     player.tryConsumeJump();
+     player.update();
+     checkCollisions();
+     platforms.forEach(p=>p.update());
+     hazards.forEach(h=>h.update());
+
+     // score & best
+     score = Math.max(score, Math.floor(-cameraY));
+     if (score > bestScore){
+       bestScore = score;
+       localStorage.setItem('kangaroo_best', String(bestScore));
+     }
+
+     // camera follows only when player pushes near top third
+     const topFollowLine = GAME_HEIGHT / 3;
+     if (player.y - cameraY < topFollowLine) {
+       cameraY = player.y - topFollowLine;
+     }
+
+     // generate new platforms above
+     const topY = platforms[platforms.length-1].y;
+     if(topY > cameraY - PLATFORM_SPACING_Y) {
+       generatePlatform(topY - PLATFORM_SPACING_Y);
+     }
+
+     // cleanup far-below
+     platforms = platforms.filter(p=> p.y - cameraY < GAME_HEIGHT + 120);
+     hazards   = hazards.filter(h=> h.platform.y - cameraY < GAME_HEIGHT + 120);
+     powerups  = powerups.filter(p=> p.platform.y - cameraY < GAME_HEIGHT + 120);
+   }
+
+   function draw(){
+     if (gameState==='menu'){
+       drawMenu();
+       return;
+     }
+
+     drawBackground();
+
+     // world
+     platforms?.forEach(p=>p.draw());
+     hazards?.forEach(h=>h.draw());
+     powerups?.forEach(p=>p.draw());
+     if (mode==='finish' && finishLine) finishLine.draw();
+     player?.draw();
+
+     // spikes & HUD
+     drawBottomSpikes();
+     drawHUD();
+
+     // overlays
+     if(gameState==='gameOver') drawGameOver();
+     if(gameState==='win') drawWin();
+
+     // countdown overlays
+     if (gameState==='countdown'){
+       const rem = Math.max(0, 3 - Math.floor((performance.now()-countdownStart)/1000));
+       if (rem > 0){
+         drawCountdownOverlay(String(rem));
+       }else{
+         drawCountdownOverlay('GO!');
+         if ((performance.now() - countdownStart) > 3500){
+           finishCountdownToPlaying();
+         }
+       }
+     }
+     if (gameState==='reviveCountdown'){
+       const rem = Math.max(0, 3 - Math.floor((performance.now()-countdownStart)/1000));
+       if (rem > 0){
+         drawCountdownOverlay(String(rem));
+       }else{
+         drawCountdownOverlay('GO!');
+         if ((performance.now() - countdownStart) > 3500){
+           doRevivePlacement();
+           gameState = 'playing';
+         }
+       }
+     }
+   }
+
+   // ====== Flow helpers / input ======
+   function beginCountdown(){ ensureAudio(); countdownStart = performance.now(); gameState='countdown'; playSound('tick'); }
+   function beginReviveCountdown(){ ensureAudio(); countdownStart = performance.now(); gameState='reviveCountdown'; playSound('tick'); }
+   function startRun(){ initRun(); beginCountdown(); }
+   function finishCountdownToPlaying(){ gameStartTime = performance.now(); gameState='playing'; }
+
+   function doRevivePlacement(){
+     if (mode === 'infinite'){
+       spikeRiseOffset = 0;
+       gameStartTime = performance.now(); // full grace
+       const safeTop = spikePeakY() - REVIVE_SAFETY_GAP - player.height;
+       player.y = Math.min(player.y, safeTop);
+       player.vy = -6;
+       player.isInvincible = true;
+       player.invincibilityTimer = REVIVE_INVINCIBLE_MS;
+     } else {
+       const safeTop = spikePeakY() - REVIVE_SAFETY_GAP - player.height;
+       player.y = Math.min(player.y, safeTop);
+       player.vy = -6;
+       player.isInvincible = true;
+       player.invincibilityTimer = REVIVE_INVINCIBLE_MS;
+       gameStartTime = performance.now() - (SPIKE_GRACE_MS - 600);
+     }
+   }
+
+   document.addEventListener('keydown', e=>{
+     ensureAudio();
+
+     if(e.code==='ArrowLeft')  keys.left = true;
+     if(e.code==='ArrowRight') keys.right = true;
+
+     if(e.code==='Digit1' && gameState==='menu'){ mode='finish'; startRun(); }
+     if(e.code==='Digit2' && gameState==='menu'){ mode='infinite'; startRun(); }
+
+     if(e.code==='KeyM'){ gameState = 'menu'; keys.left = false; keys.right = false; }
+
+     if(e.code==='Space'){
+       if(gameState==='playing'){
+         lastJumpPressTime = performance.now();
+       }else if(gameState==='gameOver' || gameState==='win'){
+         startRun();
+       }
+     }
+
+     if(e.code==='KeyH' && gameState==='gameOver' && hearts>0){
+       hearts -= 1;
+       beginReviveCountdown();
+     }
+   });
+   document.addEventListener('keyup', e=>{
+     if(e.code==='ArrowLeft')  keys.left = false;
+     if(e.code==='ArrowRight') keys.right = false;
+   });
+
+   canvas.addEventListener('mousemove', e=>{
+     const rect = canvas.getBoundingClientRect();
+     mouse.x = e.clientX - rect.left;
+     mouse.y = e.clientY - rect.top;
+   });
+   canvas.addEventListener('click', ()=>{
+     ensureAudio();
+     if(gameState!=='menu') return;
+     if(hit(btns.finish, mouse)) { mode='finish'; startRun(); }
+     if(hit(btns.infinite, mouse)) { mode='infinite'; startRun(); }
+   });
+   function hit(b, m){ return m.x>=b.x && m.x<=b.x+b.w && m.y>=b.y && m.y<=b.y+b.h; }
+
+   function gameLoop(){ update(); draw(); requestAnimationFrame(gameLoop); }
+
+   // --- Boot ---
+   (function boot(){ initDecor(); gameState='menu'; gameLoop(); })();
+ </script>
+</body>
+</html>
